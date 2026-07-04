@@ -1,7 +1,6 @@
 import express from 'express'
 import cors from 'cors'
 import { Client } from '@gradio/client'
-import { v2 as cloudinary } from 'cloudinary'
 import admin from 'firebase-admin'
 import dotenv from 'dotenv'
 
@@ -20,12 +19,6 @@ if (!admin.apps.length) {
 }
 
 const db = admin.firestore()
-
-cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-  api_key: process.env.CLOUDINARY_API_KEY,
-  api_secret: process.env.CLOUDINARY_API_SECRET,
-})
 
 function getFileReference(value) {
   if (!value) {
@@ -62,9 +55,15 @@ app.get('/health', (_req, res) => res.json({ status: 'ok' }))
 
 app.post('/generate-3d', async (req, res) => {
   const { photoUrl, dishId, restaurantId } = req.body
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME
+  const uploadPreset = process.env.CLOUDINARY_UPLOAD_PRESET
 
   if (!photoUrl || !dishId || !restaurantId) {
     return res.status(400).json({ error: 'Missing required fields' })
+  }
+
+  if (!cloudName || !uploadPreset) {
+    return res.status(500).json({ error: 'Cloudinary env vars are missing' })
   }
 
   res.json({ status: 'generating', message: '3D model generation started' })
@@ -121,23 +120,25 @@ app.post('/generate-3d', async (req, res) => {
 
     const glbBuffer = Buffer.from(await glbResponse.arrayBuffer())
 
-    const uploadResult = await new Promise((resolve, reject) => {
-      const uploadStream = cloudinary.uploader.upload_stream(
-        {
-          resource_type: 'raw',
-          folder: 'technorphic/models',
-          public_id: `dish-${dishId}`,
-          format: 'glb',
-        },
-        (error, result) => {
-          if (error) reject(error)
-          else resolve(result)
-        },
-      )
+    const uploadBlob = new Blob([glbBuffer], { type: 'model/gltf-binary' })
+    const formData = new FormData()
+    formData.append('file', uploadBlob, `dish-${dishId}.glb`)
+    formData.append('upload_preset', uploadPreset)
+    formData.append('resource_type', 'raw')
+    formData.append('folder', 'technorphic/models')
+    formData.append('public_id', `dish-${dishId}`)
 
-      uploadStream.end(glbBuffer)
+    const uploadResponse = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/raw/upload`, {
+      method: 'POST',
+      body: formData,
     })
 
+    if (!uploadResponse.ok) {
+      const uploadBody = await uploadResponse.text()
+      throw new Error(`Cloudinary upload failed: ${uploadBody}`)
+    }
+
+    const uploadResult = await uploadResponse.json()
     const glbUrl = uploadResult?.secure_url
     if (!glbUrl) throw new Error('No Cloudinary URL returned')
 
